@@ -208,6 +208,37 @@ def _data_url(url: str) -> tuple[str, str] | None:
     return head, data
 
 
+def wire_image_url(raw: str, workdir: str) -> tuple[str, str]:
+    """(url to send, reason when nothing should be sent) for a Chat Completions or Responses image part.
+
+    A model that attaches a local image writes file:///tmp/shot.png or the bare path; no API fetches either, and the
+    part stays in the transcript, so one such line would fail every later turn. Inline it as a data URL instead, or
+    replace it with a note the model can read and work around."""
+    if raw.startswith(("data:", "http://", "https://")):
+        return raw, ""
+    path_text = raw[len("file://"):] if raw.startswith("file://") else raw
+    if not path_text:
+        return "", "no local image path."
+    if "\x00" in path_text:
+        return "", "local image path contains a NUL byte."
+    try:
+        path = Path(path_text).expanduser()
+        if not path.is_absolute():
+            path = Path(workdir) / path
+        # Pipes and devices can block a model call indefinitely; only regular files are attachments.
+        if not path.is_file():
+            return "", f"{raw!r} does not exist or is not a regular file."
+        with path.open("rb") as f:
+            head = f.read(12)
+            mime = image_mime(head)
+            if not mime:
+                return "", f"{raw!r} is not a supported PNG, JPEG, GIF or WEBP image."
+            data = head + f.read()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return "", f"could not read {raw!r}: {exc}"
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}", ""
+
+
 def _text(parts: Any) -> str:
     if isinstance(parts, str):
         return parts
@@ -320,6 +351,25 @@ class Responses:
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
+        # A model can attach a local image by path; inline it (or replace it with a note) on the wire, so the
+        # transcript does not keep a part every later request would fail on.
+        ui = []
+        for it in items:
+            content = it.get("content")
+            if not isinstance(content, list):
+                ui.append(it)
+                continue
+            wired = []
+            for part in content:
+                if (isinstance(part, dict) and part.get("type") == "input_image"
+                        and isinstance(part.get("image_url"), str)):
+                    sent, note = wire_image_url(part["image_url"], cfg.get("workdir") or "/app")
+                    wired.append({**part, "image_url": sent} if sent else
+                                 {"type": "input_text", "text": "[harness] image not sent: " + note})
+                else:
+                    wired.append(part)
+            ui.append({**it, "content": wired})
+        items = ui
         effort = cfg.get("reasoning_effort") or "medium"
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
@@ -962,7 +1012,7 @@ class Chat:
                                                   "parameters": t["parameters"]}} for t in specs]
 
     @staticmethod
-    def normalize_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def normalize_parts(items: list[dict[str, Any]], workdir: str) -> list[dict[str, Any]]:
         """Repair known content-part wrappers on send; the editable transcript keeps the original attachments
         and block names."""
         def part(block: Any) -> Any:
@@ -977,7 +1027,10 @@ class Chat:
             raw = block.get("image_url")
             if (kind == "image_url" and isinstance(raw, dict)
                     and isinstance(raw.get("url"), str) and raw["url"]):
-                return block
+                sent, note = wire_image_url(raw["url"], workdir)
+                if not sent:
+                    return {"type": "text", "text": "[harness] image not sent: " + note, **cache}
+                return {**block, "image_url": {**raw, "url": sent}}
             detail = block.get("detail")
             if kind == "image":
                 source = block.get("source")
@@ -993,7 +1046,10 @@ class Chat:
                     break
                 raw = raw.get("image_url")
             if isinstance(raw, str) and raw:
-                url = {"url": raw}
+                sent, note = wire_image_url(raw, workdir)
+                if not sent:
+                    return {"type": "text", "text": "[harness] image not sent: " + note, **cache}
+                url = {"url": sent}
                 if detail in ("auto", "low", "high"):
                     url["detail"] = detail
                 return {"type": "image_url", "image_url": url, **cache}
@@ -1010,7 +1066,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(agent.items):
+        for it in self.normalize_parts(agent.items, cfg.get("workdir") or "/app"):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {

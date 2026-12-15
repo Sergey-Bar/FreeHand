@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import json
 from pathlib import Path
@@ -62,6 +63,19 @@ def test_image_shapes_are_normalized_only_on_the_wire(block):
     assert body(items) == messages(NATIVE)
     assert items == original
     assert body(items) == messages(NATIVE)
+
+
+def test_a_file_url_image_is_inlined_on_the_wire(tmp_path):
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(base64.b64decode(DATA))
+    block = {"type": "image_url", "image_url": {"url": shot.as_uri()}}
+    assert body(messages(block), workdir=str(tmp_path)) == messages(NATIVE)
+
+
+def test_an_unreadable_local_image_becomes_a_note(tmp_path):
+    block = {"type": "image_url", "image_url": {"url": (tmp_path / "nope.png").as_uri()}}
+    part = body(messages(block), workdir=str(tmp_path))[0]["content"][1]
+    assert part["type"] == "text" and part["text"].startswith("[harness] image not sent:")
 
 
 def test_responses_text_parts_are_normalized_on_the_wire():
