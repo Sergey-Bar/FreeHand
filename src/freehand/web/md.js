@@ -842,6 +842,12 @@ function inline(source) {
 
 function markdown(source) {
   const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
+  // Per CommonMark a closing fence may be followed only by spaces and must be at least as long as
+  // the opener, so a ```python line inside a ``` block is body text rather than a close.
+  const closesFence = (line, ticks) => {
+    const m = line.trim().match(/^(`{3,}|~{3,})$/);
+    return !!m && m[1][0] === ticks[0] && m[1].length >= ticks.length;
+  };
   const out = [];
   let para = [];
   // a line break the model wrote stays one, as in the terminal and in other chat interfaces
@@ -885,7 +891,7 @@ function markdown(source) {
     if (fence) {
       flush();
       const body = [];
-      for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
+      for (i++; i < lines.length && !closesFence(lines[i], fence[1]); i++) body.push(lines[i]);
       out.push(codeBlock(body.join("\n"), fence[2]));
     } else if (display && display.html) {
       flush();
@@ -927,7 +933,7 @@ function markdown(source) {
           const inner = lines[i].match(/^(\s*)(```+|~~~+)\s*([\w+#.-]*)/);
           if (inner) {                                // a code block in an item, indented with it
             const body = [];
-            for (i++; i < lines.length && !lines[i].trim().startsWith(inner[2]); i++) {
+            for (i++; i < lines.length && !closesFence(lines[i], inner[2]); i++) {
               body.push(lines[i].startsWith(inner[1]) ? lines[i].slice(inner[1].length) : lines[i].trimStart());
             }
             html += codeBlock(body.join("\n"), inner[3]);
