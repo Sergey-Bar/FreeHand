@@ -74,6 +74,8 @@ VERSION = "0.1.5"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
+# A 429 without Retry-After usually means a shared pool asked for a pause in seconds, not tenths.
+RATE_LIMIT_DELAY_S = 5.0
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
 # Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
@@ -1292,9 +1294,10 @@ class Agent:
                 if last.code in NON_RETRYABLE_CODES:
                     raise last from None
                 # HTTP 5xx has already used its request retries. Only server advice permits another batch.
-                rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
-                if not (exc.status in (408, 409) or (exc.status == 429 and rate_limit)
-                        or (exc.status == 429 or exc.status >= 500) and exc.retry_after is not None):
+                # A 429 is safe to resend by status: gateways such as OpenRouter send the number 429 as
+                # error.code and no Retry-After, which the string check alone can never match.
+                if not (exc.status in (408, 409, 429)
+                        or (exc.status >= 500 and exc.retry_after is not None)):
                     raise self._gave_up(last) from None
                 retry_after, status = exc.retry_after, exc.status
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
@@ -1341,7 +1344,13 @@ class Agent:
                     retries = 0
                     continue
                 break
-            wait = retry_after if retry_after is not None else retry_delay(retries)
+            # A gateway's Retry-After wins; a bare 429 gets seconds, since a shared pool means "shortly".
+            if retry_after is not None:
+                wait = retry_after
+            elif status == 429:
+                wait = RATE_LIMIT_DELAY_S * 2 ** min(retries, 4)
+            else:
+                wait = retry_delay(retries)
             if not self._backoff(wait, reason, retries, status, detail, max_retries=limit):
                 break
             retries += 1

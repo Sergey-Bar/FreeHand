@@ -82,6 +82,16 @@ def test_terminal_errors_do_not_retry_even_with_server_advice(runner, code, stat
     assert len(sends) == 1 and waits == []
 
 
+def test_a_bare_429_is_retried_by_status_with_seconds_between_attempts(runner):
+    mod, agent, waits, events, sends, script = runner
+    # OpenRouter's shape: the number 429 in error.code and no Retry-After.
+    busy = '{"error":{"message":"Provider returned error","code":429}}'
+    script([mod._providers.HTTPStatusError(429, busy)] * 2 + [{"output": []}])
+    assert agent.call_model()["output"] == []
+    assert len(sends) == 3
+    assert waits == [5, 10]
+
+
 @pytest.mark.parametrize("error", [ConnectionError("offline"), urllib.error.URLError(socket.gaierror("DNS"))])
 def test_remote_network_waits_past_stream_limit_and_eventually_recovers(runner, error):
     mod, agent, waits, events, sends, script = runner
