@@ -300,6 +300,14 @@ def mutate(request: dict) -> dict:
             # Saving none removes the key: with a list and without one are the only two states.
             if models:
                 profiles[cid]["models"] = models
+                # The profile keeps a model only while it lists it (#612, #624): a re-listed set that drops the
+                # stored model clears it, and for the active connection the flat copy as well, because
+                # activate() and sync_connection() copy between the two and would bring the old value back.
+                config = profiles[cid].setdefault("config", {})
+                if config.get("model") not in models:
+                    config.pop("model", None)
+                    if cid == data.get("active_connection"):
+                        data.pop("model", None)
             else:
                 profiles[cid].pop("models", None)
         else:
